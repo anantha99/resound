@@ -9,6 +9,7 @@ from resound.api.app import app
 from resound.api.dependencies import reset_memory_cache
 from resound.memory import SqlMemory
 from resound.models import ActionClass, Classification, RawSignal, Route, Sentiment, Severity
+from resound.ops.demo_population import seed_synthetic_demo_signals
 
 
 @pytest.fixture
@@ -38,6 +39,30 @@ def test_brand_list_uses_tenant_context_when_header_is_present(tenant_client):
 
     assert response.status_code == 200
     assert [brand["slug"] for brand in response.json()] == ["acme"]
+    assert response.json()[0]["ownerOptions"] == []
+
+
+def test_tenant_demo_brands_expose_alternate_owners_for_rerouting(tenant_client):
+    seed_synthetic_demo_signals(SqlMemory())
+    headers = {"X-Resound-Organization": "demo"}
+    response = tenant_client.get("/api/brands", headers=headers)
+
+    assert response.status_code == 200
+    brands = {brand["slug"]: brand for brand in response.json()}
+    for slug, alternate in {"liquiddeath": "#triage", "notion": "#review-queue"}.items():
+        assert alternate in {option["owner"] for option in brands[slug]["ownerOptions"]}
+        signals = tenant_client.get(
+            "/api/signals", params={"brandId": slug}, headers=headers,
+        )
+        assert signals.status_code == 200
+        route = signals.json()["signals"][0]["route"]
+        assert route["owner"] != alternate
+        result = tenant_client.patch(
+            f"/api/routes/{route['id']}/reroute", json={"owner": alternate}, headers=headers,
+        )
+        assert result.status_code == 200
+        assert result.json()["owner"] == alternate
+        assert result.json()["reroutedFrom"] == route["owner"]
 
 
 def test_signal_route_and_pattern_reads_are_tenant_scoped(tenant_client):
