@@ -17,7 +17,9 @@ from resound.gateway import (
     DEMO_POPULATION_RELIABLE_MODEL_PROFILE,
 )
 from resound.memory import (
+    BrandRow,
     ClassificationRow,
+    FeedbackRow,
     LLMCallRow,
     RouteRow,
     SignalRow,
@@ -25,6 +27,8 @@ from resound.memory import (
     SqlMemory,
     WorkflowJobRow,
 )
+from resound.models import ActionClass, Classification, RawSignal, Sentiment, Severity
+from resound.routers.rules import RulesRouter
 from resound.social import V1_PUBLIC_SOURCE_TYPES, ListeningProfile, SourceType
 from resound.tenancy import TenantContext
 from resound.workflows.public_listening import (
@@ -49,6 +53,61 @@ class SeededDemoBrand:
     slug: str
     organization_id: int
     brand_id: int
+
+
+@dataclass(frozen=True)
+class SyntheticSignal:
+    key: str
+    content: str
+    summary: str
+    area: str
+    severity: Severity
+    action: ActionClass
+    reviewed: bool = False
+    sentiment: Sentiment = Sentiment.NEGATIVE
+
+
+SYNTHETIC_SIGNALS = {
+    "liquiddeath": (
+        SyntheticSignal(
+            "duplicate-charge",
+            "My Liquid Death subscription order shows two charges for the same case.",
+            "Subscriber reports a duplicate charge for one order.",
+            "billing",
+            Severity.HIGH,
+            ActionClass.IMMEDIATE,
+            reviewed=True,
+        ),
+        SyntheticSignal(
+            "damaged-shipment",
+            "Two cans in my Liquid Death delivery leaked in the box. Can I get replacements?",
+            "Customer requests replacements for cans damaged in transit.",
+            "cs",
+            Severity.MEDIUM,
+            ActionClass.SPRINT,
+        ),
+    ),
+    "notion": (
+        SyntheticSignal(
+            "offline-sync",
+            "My Notion edits made offline on mobile still haven't synced after reconnecting.",
+            "Mobile edits remain unsynced after reconnecting.",
+            "engineering",
+            Severity.HIGH,
+            ActionClass.SPRINT,
+            reviewed=True,
+        ),
+        SyntheticSignal(
+            "template-defaults",
+            "Could Notion let us set a default database template for each view?",
+            "Workspace user requests per-view default templates.",
+            "product",
+            Severity.LOW,
+            ActionClass.ROADMAP,
+            sentiment=Sentiment.NEUTRAL,
+        ),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -113,27 +172,40 @@ def seed_demo_brands(
     organization: str = "demo",
     brands: list[str] | None = None,
     brands_dir: Path = Path("brands"),
+    preserve_existing: bool = False,
 ) -> list[SeededDemoBrand]:
     """Idempotently ensure tenant rows and listening profiles for demo brands."""
     slugs = validate_demo_brands(brands, brands_dir)
-    organization_id = memory.ensure_organization(organization, organization.title())
+    organization_id = memory.ensure_organization(
+        organization, None if preserve_existing else organization.title(),
+    )
+    existing_brands: dict[str, BrandRow] = {}
+    if preserve_existing:
+        tenant = TenantContext(organization_id, organization, team_id=None, user_id=None)
+        existing_brands = {brand.slug: brand for brand in memory.list_brands_for_tenant(tenant)}
     seeded: list[SeededDemoBrand] = []
     for slug in slugs:
         cfg = load_brand_config(slug, brands_dir=brands_dir)
-        enabled_sources = _enabled_public_sources(cfg)
-        brand = memory.ensure_brand(
-            organization_id,
-            cfg.slug,
-            cfg.name,
-            description=cfg.description,
-            source_config=cfg.sources,
-        )
-        memory.save_listening_profile(
+        brand = existing_brands.get(slug)
+        if brand is None:
+            brand = memory.ensure_brand(
+                organization_id,
+                cfg.slug,
+                cfg.name,
+                description=cfg.description,
+                source_config=cfg.sources,
+            )
+        if not preserve_existing or memory.get_listening_profile(
             organization_id=organization_id,
             brand_id=brand.id,
-            profile=build_brand_listening_profile(cfg, enabled_sources),
-            authored_by="agent",
-        )
+            brand_slug=slug,
+        ) is None:
+            memory.save_listening_profile(
+                organization_id=organization_id,
+                brand_id=brand.id,
+                profile=build_brand_listening_profile(cfg, _enabled_public_sources(cfg)),
+                authored_by="agent",
+            )
         seeded.append(
             SeededDemoBrand(
                 slug=slug,
@@ -142,6 +214,80 @@ def seed_demo_brands(
             )
         )
     return seeded
+
+
+def seed_synthetic_demo_signals(
+    memory: SqlMemory,
+    *,
+    organization: str = "demo",
+    brands_dir: Path = Path("brands"),
+) -> dict[str, int]:
+    """Add offline examples without changing existing data or listening settings."""
+    seeded = seed_demo_brands(
+        memory, organization=organization, brands_dir=brands_dir, preserve_existing=True,
+    )
+    added = dict.fromkeys((brand.slug for brand in seeded), 0)
+    now = datetime.now(UTC)
+    with memory.session() as session:
+        for brand in seeded:
+            cfg = load_brand_config(brand.slug, brands_dir=brands_dir)
+            router = RulesRouter(cfg.routing, cfg.people)
+            for example in SYNTHETIC_SIGNALS[brand.slug]:
+                raw = RawSignal(
+                    source="synthetic",
+                    provider="resound-demo",
+                    external_id=example.key,
+                    author_handle="demo-customer",
+                    content=example.content,
+                    posted_at=now,
+                    raw_metadata={"synthetic": True},
+                )
+                dedupe_key = memory.signal_dedupe_key(
+                    brand.slug,
+                    raw,
+                    organization_id=brand.organization_id,
+                    brand_id=brand.brand_id,
+                )
+                if session.scalar(select(SignalRow.id).where(SignalRow.dedupe_key == dedupe_key)):
+                    continue
+
+                classification = Classification(
+                    is_about_brand=True,
+                    area=example.area,
+                    sentiment=example.sentiment,
+                    severity=example.severity,
+                    action_class=example.action,
+                    summary=example.summary,
+                    confidence=0.92,
+                )
+                route = router.route(raw, classification)
+                signal_row = SignalRow(
+                    organization_id=brand.organization_id,
+                    brand_id=brand.brand_id,
+                    brand_slug=brand.slug,
+                    dedupe_key=dedupe_key,
+                    **raw.model_dump(),
+                )
+                classification_row = ClassificationRow(
+                    signal=signal_row, **classification.model_dump(mode="json"),
+                )
+                session.add(classification_row)
+                session.flush()
+                route_row = RouteRow(
+                    signal=signal_row, classification_id=classification_row.id, **route.model_dump(),
+                )
+                session.add(route_row)
+                if example.reviewed:
+                    session.flush()
+                    session.add(FeedbackRow(
+                        route_id=route_row.id,
+                        correct=True,
+                        note="Synthetic review: this is the right team.",
+                        submitted_by="demo-reviewer",
+                    ))
+                added[brand.slug] += 1
+        session.commit()
+    return added
 
 
 def populate_demo_brands(

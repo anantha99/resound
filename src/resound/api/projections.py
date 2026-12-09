@@ -112,6 +112,7 @@ def _tenant_brand_to_schema(row: BrandRow, memory: SqlMemory) -> schemas.Brand:
         source for source, config in source_config.items()
         if not isinstance(config, dict) or config.get("enabled", True)
     ]
+    bundle = load_brand_config(row.slug) if row.slug in list_brand_slugs() else None
     return schemas.Brand(
         id=row.id,
         name=row.display_name,
@@ -121,7 +122,7 @@ def _tenant_brand_to_schema(row: BrandRow, memory: SqlMemory) -> schemas.Brand:
         sources_active=active_sources,
         last_ingested=_last_ingested(memory, row.slug, organization_id=row.organization_id),
         tagline=row.description,
-        owner_options=[],
+        owner_options=owner_options_for_brand(bundle) if bundle else [],
     )
 
 

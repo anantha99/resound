@@ -31,6 +31,7 @@ from resound.ops.demo_population import (
     DemoPopulationAlreadyRunningError,
     build_brand_listening_profile,
     populate_demo_brands,
+    seed_synthetic_demo_signals,
 )
 from resound.pipeline import Pipeline
 from resound.social import V1_PUBLIC_SOURCE_TYPES, SourceType
@@ -234,6 +235,22 @@ def sync_public_listening_cmd(
     )
     if result.failed_sources:
         console.print(f"[red]failed_sources={result.failed_sources}[/]")
+
+
+@app.command("seed-demo-signals")
+def seed_demo_signals_cmd(
+    organization: str = typer.Option("demo", help="Demo organization slug to seed/use"),
+) -> None:
+    """Add synthetic Liquid Death and Notion signals without calling external services."""
+    _setup_logging()
+    try:
+        added = seed_synthetic_demo_signals(SqlMemory(), organization=organization)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from exc
+
+    for brand, count in added.items():
+        console.print(f"{brand}: added {count} synthetic signals")
 
 
 @app.command("populate-demo-brands")
