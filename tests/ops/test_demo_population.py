@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,6 +170,22 @@ def test_synthetic_demo_signals_are_labeled_routed_and_idempotent(tmp_path):
         }
         assert len(reviews) == 2
     assert _count(memory, LLMCallRow) == 0
+
+
+def test_synthetic_demo_reseed_preserves_existing_listening_settings(tmp_path):
+    memory = _memory(tmp_path)
+    seed_synthetic_demo_signals(memory)
+    organization_id = memory.ensure_organization("demo")
+    source_config = {"reddit": {"subreddits": ["custom-community"]}}
+    brand = memory.ensure_brand(organization_id, "notion", source_config=source_config)
+    scope = {"organization_id": organization_id, "brand_id": brand.id}
+    existing = memory.get_listening_profile(brand_slug="notion", **scope)
+    assert existing is not None
+    customized = replace(existing, keywords=["custom keyword"], excluded_terms=["off topic"])
+    memory.save_listening_profile(profile=customized, **scope)
+
+    assert seed_synthetic_demo_signals(memory) == {"liquiddeath": 0, "notion": 0}
+    assert memory.get_listening_profile(brand_slug="notion", **scope) == customized
 
 
 def test_default_brand_selection_fails_if_an_approved_bundle_is_missing(tmp_path):

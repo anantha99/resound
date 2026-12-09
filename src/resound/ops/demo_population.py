@@ -17,6 +17,7 @@ from resound.gateway import (
     DEMO_POPULATION_RELIABLE_MODEL_PROFILE,
 )
 from resound.memory import (
+    BrandRow,
     ClassificationRow,
     FeedbackRow,
     LLMCallRow,
@@ -171,27 +172,40 @@ def seed_demo_brands(
     organization: str = "demo",
     brands: list[str] | None = None,
     brands_dir: Path = Path("brands"),
+    preserve_existing: bool = False,
 ) -> list[SeededDemoBrand]:
     """Idempotently ensure tenant rows and listening profiles for demo brands."""
     slugs = validate_demo_brands(brands, brands_dir)
-    organization_id = memory.ensure_organization(organization, organization.title())
+    organization_id = memory.ensure_organization(
+        organization, None if preserve_existing else organization.title(),
+    )
+    existing_brands: dict[str, BrandRow] = {}
+    if preserve_existing:
+        tenant = TenantContext(organization_id, organization, team_id=None, user_id=None)
+        existing_brands = {brand.slug: brand for brand in memory.list_brands_for_tenant(tenant)}
     seeded: list[SeededDemoBrand] = []
     for slug in slugs:
         cfg = load_brand_config(slug, brands_dir=brands_dir)
-        enabled_sources = _enabled_public_sources(cfg)
-        brand = memory.ensure_brand(
-            organization_id,
-            cfg.slug,
-            cfg.name,
-            description=cfg.description,
-            source_config=cfg.sources,
-        )
-        memory.save_listening_profile(
+        brand = existing_brands.get(slug)
+        if brand is None:
+            brand = memory.ensure_brand(
+                organization_id,
+                cfg.slug,
+                cfg.name,
+                description=cfg.description,
+                source_config=cfg.sources,
+            )
+        if not preserve_existing or memory.get_listening_profile(
             organization_id=organization_id,
             brand_id=brand.id,
-            profile=build_brand_listening_profile(cfg, enabled_sources),
-            authored_by="agent",
-        )
+            brand_slug=slug,
+        ) is None:
+            memory.save_listening_profile(
+                organization_id=organization_id,
+                brand_id=brand.id,
+                profile=build_brand_listening_profile(cfg, _enabled_public_sources(cfg)),
+                authored_by="agent",
+            )
         seeded.append(
             SeededDemoBrand(
                 slug=slug,
@@ -208,8 +222,10 @@ def seed_synthetic_demo_signals(
     organization: str = "demo",
     brands_dir: Path = Path("brands"),
 ) -> dict[str, int]:
-    """Add offline examples without changing existing signals or feedback."""
-    seeded = seed_demo_brands(memory, organization=organization, brands_dir=brands_dir)
+    """Add offline examples without changing existing data or listening settings."""
+    seeded = seed_demo_brands(
+        memory, organization=organization, brands_dir=brands_dir, preserve_existing=True,
+    )
     added = dict.fromkeys((brand.slug for brand in seeded), 0)
     now = datetime.now(UTC)
     with memory.session() as session:
