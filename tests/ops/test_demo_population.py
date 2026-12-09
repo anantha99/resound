@@ -18,6 +18,7 @@ from resound.gateway import (
 from resound.memory import (
     BrandRow,
     ClassificationRow,
+    FeedbackRow,
     ListeningProfileRow,
     LLMCallRow,
     OrganizationRow,
@@ -36,6 +37,7 @@ from resound.ops.demo_population import (
     brand_search_terms,
     populate_demo_brands,
     seed_demo_brands,
+    seed_synthetic_demo_signals,
     validate_demo_brands,
 )
 from resound.workflows.public_listening import sync_public_listening
@@ -128,6 +130,45 @@ def test_scalar_brand_search_terms_are_not_split_into_characters():
     cfg = SimpleNamespace(sources={"reddit": {"search_terms": "Notion outage"}})
 
     assert brand_search_terms(cfg) == ["Notion outage"]
+
+
+def test_synthetic_demo_signals_are_labeled_routed_and_idempotent(tmp_path):
+    memory = _memory(tmp_path)
+    organization = "offline-demo"
+
+    assert seed_synthetic_demo_signals(memory, organization=organization) == {
+        "liquiddeath": 2,
+        "notion": 2,
+    }
+    assert seed_synthetic_demo_signals(memory, organization=organization) == {
+        "liquiddeath": 0,
+        "notion": 0,
+    }
+
+    with memory.session() as session:
+        signals = session.scalars(select(SignalRow)).all()
+        tenant = session.scalar(select(OrganizationRow).where(OrganizationRow.slug == organization))
+        assert len(signals) == 4
+        assert {signal.organization_id for signal in signals} == {tenant.id}
+        assert all(
+            signal.source == "synthetic" and signal.raw_metadata["synthetic"] and signal.url is None
+            for signal in signals
+        )
+        assert {
+            (signal.brand_slug, signal.classification.area, signal.route.owner_id)
+            for signal in signals
+        } == {
+            ("liquiddeath", "billing", "@billing-lead"),
+            ("liquiddeath", "cs", "#cs-team"),
+            ("notion", "engineering", "@eng-on-call"),
+            ("notion", "product", "@product-lead"),
+        }
+        reviews = session.scalars(select(FeedbackRow)).all()
+        assert {review.route_id for review in reviews if review.correct} == {
+            signal.route.id for signal in signals if signal.classification.severity == "high"
+        }
+        assert len(reviews) == 2
+    assert _count(memory, LLMCallRow) == 0
 
 
 def test_default_brand_selection_fails_if_an_approved_bundle_is_missing(tmp_path):
@@ -759,6 +800,20 @@ def test_unsupported_source_is_rejected():
 
 
 runner = CliRunner()
+
+
+def test_cli_seeds_synthetic_signals_without_provider_keys(tmp_path, monkeypatch):
+    path = tmp_path / "demo-population.db"
+    monkeypatch.setenv("RESOUND_DATABASE_URL", f"sqlite:///{path}")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("APIFY_API_TOKEN", raising=False)
+
+    result = runner.invoke(app, ["seed-demo-signals"])
+
+    assert result.exit_code == 0, result.output
+    assert "liquiddeath: added 2 synthetic signals" in result.output
+    assert "notion: added 2 synthetic signals" in result.output
+    assert _count(_memory(tmp_path), SignalRow) == 4
 
 
 def test_cli_rejects_dry_run_with_seed_only():

@@ -18,6 +18,7 @@ from resound.gateway import (
 )
 from resound.memory import (
     ClassificationRow,
+    FeedbackRow,
     LLMCallRow,
     RouteRow,
     SignalRow,
@@ -25,6 +26,8 @@ from resound.memory import (
     SqlMemory,
     WorkflowJobRow,
 )
+from resound.models import ActionClass, Classification, RawSignal, Sentiment, Severity
+from resound.routers.rules import RulesRouter
 from resound.social import V1_PUBLIC_SOURCE_TYPES, ListeningProfile, SourceType
 from resound.tenancy import TenantContext
 from resound.workflows.public_listening import (
@@ -49,6 +52,61 @@ class SeededDemoBrand:
     slug: str
     organization_id: int
     brand_id: int
+
+
+@dataclass(frozen=True)
+class SyntheticSignal:
+    key: str
+    content: str
+    summary: str
+    area: str
+    severity: Severity
+    action: ActionClass
+    reviewed: bool = False
+    sentiment: Sentiment = Sentiment.NEGATIVE
+
+
+SYNTHETIC_SIGNALS = {
+    "liquiddeath": (
+        SyntheticSignal(
+            "duplicate-charge",
+            "My Liquid Death subscription order shows two charges for the same case.",
+            "Subscriber reports a duplicate charge for one order.",
+            "billing",
+            Severity.HIGH,
+            ActionClass.IMMEDIATE,
+            reviewed=True,
+        ),
+        SyntheticSignal(
+            "damaged-shipment",
+            "Two cans in my Liquid Death delivery leaked in the box. Can I get replacements?",
+            "Customer requests replacements for cans damaged in transit.",
+            "cs",
+            Severity.MEDIUM,
+            ActionClass.SPRINT,
+        ),
+    ),
+    "notion": (
+        SyntheticSignal(
+            "offline-sync",
+            "My Notion edits made offline on mobile still haven't synced after reconnecting.",
+            "Mobile edits remain unsynced after reconnecting.",
+            "engineering",
+            Severity.HIGH,
+            ActionClass.SPRINT,
+            reviewed=True,
+        ),
+        SyntheticSignal(
+            "template-defaults",
+            "Could Notion let us set a default database template for each view?",
+            "Workspace user requests per-view default templates.",
+            "product",
+            Severity.LOW,
+            ActionClass.ROADMAP,
+            sentiment=Sentiment.NEUTRAL,
+        ),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -142,6 +200,78 @@ def seed_demo_brands(
             )
         )
     return seeded
+
+
+def seed_synthetic_demo_signals(
+    memory: SqlMemory,
+    *,
+    organization: str = "demo",
+    brands_dir: Path = Path("brands"),
+) -> dict[str, int]:
+    """Add offline examples without changing existing signals or feedback."""
+    seeded = seed_demo_brands(memory, organization=organization, brands_dir=brands_dir)
+    added = dict.fromkeys((brand.slug for brand in seeded), 0)
+    now = datetime.now(UTC)
+    with memory.session() as session:
+        for brand in seeded:
+            cfg = load_brand_config(brand.slug, brands_dir=brands_dir)
+            router = RulesRouter(cfg.routing, cfg.people)
+            for example in SYNTHETIC_SIGNALS[brand.slug]:
+                raw = RawSignal(
+                    source="synthetic",
+                    provider="resound-demo",
+                    external_id=example.key,
+                    author_handle="demo-customer",
+                    content=example.content,
+                    posted_at=now,
+                    raw_metadata={"synthetic": True},
+                )
+                dedupe_key = memory.signal_dedupe_key(
+                    brand.slug,
+                    raw,
+                    organization_id=brand.organization_id,
+                    brand_id=brand.brand_id,
+                )
+                if session.scalar(select(SignalRow.id).where(SignalRow.dedupe_key == dedupe_key)):
+                    continue
+
+                classification = Classification(
+                    is_about_brand=True,
+                    area=example.area,
+                    sentiment=example.sentiment,
+                    severity=example.severity,
+                    action_class=example.action,
+                    summary=example.summary,
+                    confidence=0.92,
+                )
+                route = router.route(raw, classification)
+                signal_row = SignalRow(
+                    organization_id=brand.organization_id,
+                    brand_id=brand.brand_id,
+                    brand_slug=brand.slug,
+                    dedupe_key=dedupe_key,
+                    **raw.model_dump(),
+                )
+                classification_row = ClassificationRow(
+                    signal=signal_row, **classification.model_dump(mode="json"),
+                )
+                session.add(classification_row)
+                session.flush()
+                route_row = RouteRow(
+                    signal=signal_row, classification_id=classification_row.id, **route.model_dump(),
+                )
+                session.add(route_row)
+                if example.reviewed:
+                    session.flush()
+                    session.add(FeedbackRow(
+                        route_id=route_row.id,
+                        correct=True,
+                        note="Synthetic review: this is the right team.",
+                        submitted_by="demo-reviewer",
+                    ))
+                added[brand.slug] += 1
+        session.commit()
+    return added
 
 
 def populate_demo_brands(
