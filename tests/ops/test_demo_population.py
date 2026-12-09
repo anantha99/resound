@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from rich.text import Text
 from sqlalchemy import func, select
 from typer.testing import CliRunner
 
@@ -771,8 +772,9 @@ def test_cli_help_documents_reliable_classifier_live_fill_option():
     result = runner.invoke(app, ["populate-demo-brands", "--help"])
 
     assert result.exit_code == 0
-    assert "--reliable-classifier" in result.output
-    assert "Sonnet 5" in result.output
+    help_text = Text.from_ansi(result.output).plain
+    assert "--reliable-classifier" in help_text
+    assert "Sonnet 5" in help_text
 
 
 def test_cli_forwards_reliable_classifier(monkeypatch):
